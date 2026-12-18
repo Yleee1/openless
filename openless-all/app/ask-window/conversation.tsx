@@ -1,46 +1,89 @@
 import { AskNotice } from './notices';
 import { motionCurve, motionDuration } from '../src/lib/motionTiming';
-import { AiStatus, type AiStatusState } from '@/components/ui/ai-status';
-import { ArrowDown, ArrowUpRight, BookOpen } from 'lucide-react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AiStatus } from '@/components/ui/ai-status';
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowUpRight,
+  BookOpen,
+  Check,
+  Copy,
+  Info,
+  RotateCcw,
+} from 'lucide-react';
+import { motion, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import {
+  askErrorCode,
+  askErrorLabel,
   askLocale,
+  hasSourcesOrSearch,
+  searchNoteForTurn,
+  searchStatusLabel,
+  sourceReadLabel,
+  statusFor,
   type AskClient,
-  type AskSource,
   type AskSubmission,
   type AskTurn,
   type AskTool,
-  type SearchStatus,
 } from './client';
 
+export { hasSourcesOrSearch, searchNoteForTurn, statusFor } from './client';
+
 const FADE =
-  'linear-gradient(to bottom, transparent 0, rgba(0,0,0,0.04) 20px, rgba(0,0,0,0.15) 48px, rgba(0,0,0,0.35) 80px, rgba(0,0,0,0.6) 112px, rgba(0,0,0,0.85) 144px, black 176px, black calc(100% - 28px), transparent 100%)';
+  'linear-gradient(to bottom, transparent 0, black 16px, black calc(100% - 16px), transparent 100%)';
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy selection copy fallback.
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
-const SEARCH_LABEL: Record<SearchStatus, string> = {
-  idle: 'Not searched',
-  disabled: 'Web Search is off',
-  unsupported: 'Search is unsupported by this model',
-  rejected: 'Search call was not accepted',
-  snippet_only: 'Only unverified snippets',
-  searching: 'Websearch · Searching…',
-  reading: 'Websearch · Reading sources…',
-  done: 'Search complete',
-  no_results: 'No results',
-  error: 'Search failed',
-  cancelled: 'Search stopped',
-};
-
-const SOURCE_READ_LABEL: Record<AskSource['readStatus'], string> = {
-  not_attempted: 'Not opened',
-  reading: 'Reading',
-  read: 'Read',
-  not_relevant: 'Not relevant',
-  blocked: 'Page blocked',
-  failed: 'Could not read',
-  cancelled: 'Reading stopped',
-};
+function conversationActionLabels(locale: string) {
+  if (/^zh-(TW|HK|MO|Hant)\b/i.test(locale)) {
+    return {
+      copy: '複製',
+      copied: '已複製',
+      retry: '重試',
+      jump: '跳到最新訊息',
+    };
+  }
+  if (/^zh\b/i.test(locale)) {
+    return {
+      copy: '复制',
+      copied: '已复制',
+      retry: '重试',
+      jump: '跳到最新消息',
+    };
+  }
+  return {
+    copy: 'Copy',
+    copied: 'Copied',
+    retry: 'Retry',
+    jump: 'Jump to latest',
+  };
+}
 
 function ToolActivity({ tools }: { tools?: AskTool[] }) {
   if (!tools?.length) return null;
@@ -58,46 +101,59 @@ function ToolActivity({ tools }: { tools?: AskTool[] }) {
   </ul>;
 }
 
-function statusFor(turn: Pick<AskTurn, 'status' | 'searchStatus'> & { deepThinking?: boolean }): {
-  state: AiStatusState;
-  label?: string;
-} {
-  if (turn.status === 'failed') return { state: 'error' };
-  if (turn.status === 'cancelled') return { state: 'error', label: 'Stopped · Incomplete' };
-  if (turn.status === 'completed') return { state: 'done' };
-  if (turn.searchStatus === 'searching')
-    return { state: 'researching', label: SEARCH_LABEL.searching };
-  if (turn.searchStatus === 'reading') return { state: 'analyzing', label: SEARCH_LABEL.reading };
-  if (turn.status === 'writing') return { state: 'writing' };
-  if (turn.status === 'thinking') {
-    return { state: 'thinking', label: turn.deepThinking ? 'Thinking deeply' : 'Working' };
-  }
-  return { state: 'thinking', label: 'Working' };
-}
-
 export function ConversationLayout({
   expanded,
   turns,
   children,
   showSources,
   latestQuestion,
+  onRetry,
+  retryDisabled = false,
 }: {
   expanded: boolean;
   turns: AskTurn[];
   children: ReactNode;
   showSources: (turnId: string) => void;
   latestQuestion?: string;
+  onRetry?: (questionText: string) => void;
+  retryDisabled?: boolean;
 }) {
   const threadRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  const copyTimer = useRef<number>();
+  const [copiedTurnId, setCopiedTurnId] = useState<string>();
   const [jumpVisible, setJumpVisible] = useState(false);
+  const [overflowing, setOverflowing] = useState(false);
   const reduced = useReducedMotion();
+  const locale = askLocale();
+  const labels = conversationActionLabels(locale);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimer.current !== undefined) window.clearTimeout(copyTimer.current);
+    };
+  }, []);
+
+  const handleCopyAnswer = useCallback((turnId: string, text: string) => {
+    void copyTextToClipboard(text).then((copied) => {
+      if (!copied) return;
+      setCopiedTurnId(turnId);
+      if (copyTimer.current !== undefined) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => {
+        setCopiedTurnId((current) => (current === turnId ? undefined : current));
+        copyTimer.current = undefined;
+      }, 2000);
+    });
+  }, []);
+
   const refreshScroll = useCallback(() => {
     const thread = threadRef.current;
     if (!thread) return;
+    const isOverflowing = thread.scrollHeight > thread.clientHeight + 6;
+    setOverflowing(isOverflowing);
     if (follow.current) thread.scrollTop = thread.scrollHeight;
-    setJumpVisible(!follow.current && thread.scrollHeight - thread.clientHeight - thread.scrollTop > 24);
+    setJumpVisible(isOverflowing && !follow.current && thread.scrollHeight - thread.clientHeight - thread.scrollTop > 24);
   }, []);
 
   useLayoutEffect(() => {
@@ -120,8 +176,6 @@ export function ConversationLayout({
     refreshScroll();
     return () => observer.disconnect();
   }, [expanded, hasTurns, refreshScroll]);
-  const jumpLabel = /^zh-(TW|HK|Hant)\b/i.test(askLocale()) ? '跳到最新訊息'
-    : /^zh\b/i.test(askLocale()) ? '跳到最新消息' : 'Jump to latest';
 
   return (
     <main className={expanded ? 'transcript-surface' : 'composer-surface'}>
@@ -129,23 +183,38 @@ export function ConversationLayout({
         {expanded && turns.length > 0 && (
           <div
             ref={threadRef}
-            className="ask-thread -mx-2 min-h-0 flex-1 overflow-y-auto px-2 pb-8 [scrollbar-width:none]"
-            style={{ maskImage: FADE, WebkitMaskImage: FADE }}
+            className="ask-thread -mx-2 min-h-0 flex-1 overflow-y-auto px-2 pb-4 [scrollbar-width:none]"
+            style={overflowing ? { maskImage: FADE, WebkitMaskImage: FADE } : undefined}
             onScroll={(event) => {
               const thread = event.currentTarget;
+              const isOverflowing = thread.scrollHeight > thread.clientHeight + 6;
+              setOverflowing(isOverflowing);
               const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 24;
               follow.current = atBottom;
-              setJumpVisible(!atBottom);
+              setJumpVisible(isOverflowing && !atBottom);
             }}
           >
-            <div ref={listRef} className="flex min-h-full flex-col justify-end gap-8 pt-40">
+            <div ref={listRef} className="ask-thread-list flex flex-col gap-5 pt-1 pb-2">
               {turns.map((turn) => {
-                const { state, label } = statusFor(turn);
+                const { state, label } = statusFor(turn, locale);
+                const answerText = turn.assistantMessage?.text ?? '';
+                const canCopy = answerText.trim().length > 0 && turn.status !== 'writing';
+                const canRetry =
+                  Boolean(onRetry) &&
+                  (turn.status === 'failed' || turn.status === 'cancelled') &&
+                  turn.userMessage.text.trim().length > 0;
+                const searchNote = searchNoteForTurn(turn, locale);
+                const turnErrorText =
+                  turn.status === 'failed'
+                    ? askErrorLabel(askErrorCode(turn.error ?? turn.searchError), locale)
+                    : null;
+                const hasActions = turn.sources.length > 0 || canCopy || canRetry;
+                const isCopied = copiedTurnId === turn.turnId;
                 return (
                   <motion.article
                     key={turn.turnId}
-                    initial={{ opacity: 0, y: reduced ? 0 : 12, filter: reduced ? 'none' : 'blur(4px)' }}
-                    animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
+                    initial={{ opacity: 0, y: reduced ? 0 : 8 }}
+                    animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: (reduced ? motionDuration.reduced : motionDuration.md) / 1000, ease: motionCurve.out }}
                     className="flex flex-col gap-3"
                   >
@@ -153,7 +222,7 @@ export function ConversationLayout({
                       className="flex flex-col items-end gap-1.5"
                       data-message-id={turn.userMessage.messageId}
                     >
-                      <div className="user-bubble max-w-[80%] rounded-[20px] px-4 py-2.5 font-runde text-[15px] leading-6 whitespace-pre-wrap break-words">
+                      <div className="user-bubble max-w-[85%] rounded-[20px] px-4 py-2.5 font-runde text-[15px] font-medium leading-[1.55] whitespace-pre-wrap break-words">
                         {turn.userMessage.text && <p>{turn.userMessage.text}</p>}
                         {turn.attachments.length > 0 && (
                           <ul className="sent-attachments" aria-label="Sent attachments">
@@ -164,36 +233,77 @@ export function ConversationLayout({
                         )}
                       </div>
                     </div>
-                    <div className="flex flex-col gap-1">
+                    <div className="flex flex-col gap-2">
                       <div style={{ minHeight: 24 }}>
-                        {turn.status !== 'failed' && <AiStatus state={state} label={label} />}
+                        <AiStatus state={state} label={label} />
                       </div>
                       <ToolActivity tools={turn.tools} />
-                      <AnimatePresence initial={false}>
-                        {turn.assistantMessage?.text && (
-                          <motion.p
-                            key={turn.assistantMessage.messageId}
-                            data-message-id={turn.assistantMessage.messageId}
-                            initial={reduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
-                            animate={{ opacity: 1, height: 'auto' }}
-                            transition={{ duration: (reduced ? motionDuration.reduced : motionDuration.md) / 1000, ease: motionCurve.out }}
-                            className="assistant-text font-runde text-[15px] leading-6 whitespace-pre-wrap break-words"
-                          >
-                            {turn.assistantMessage.text}
-                          </motion.p>
-                        )}
-                      </AnimatePresence>
-
-                      {turn.sources.length > 0 && (
-                        <button
-                          className="text-button turn-sources"
-                          type="button"
-                          onClick={() => showSources(turn.turnId)}
+                      {turn.assistantMessage?.text && (
+                        <p
+                          key={turn.assistantMessage.messageId}
+                          data-message-id={turn.assistantMessage.messageId}
+                          className="assistant-text font-runde text-[15.5px] leading-[1.68] whitespace-pre-wrap break-words"
                         >
-                          {turn.sources.some((source) => source.readStatus === 'read')
-                            ? `${turn.sources.filter((source) => source.readStatus === 'read').length} sources`
-                            : 'Sources'}
-                        </button>
+                          {turn.assistantMessage.text}
+                        </p>
+                      )}
+
+                      {turnErrorText && (
+                        <div className="turn-error-callout" role="alert">
+                          <AlertCircle size={14} aria-hidden="true" />
+                          <span>{turnErrorText}</span>
+                        </div>
+                      )}
+
+                      {searchNote && (
+                        <p className="turn-search-note" role="status">
+                          <Info size={13} aria-hidden="true" />
+                          <span>{searchNote}</span>
+                        </p>
+                      )}
+
+                      {hasActions && (
+                        <div className="turn-actions">
+                          {turn.sources.length > 0 && (
+                            <button
+                              className="text-button turn-sources"
+                              type="button"
+                              onClick={() => showSources(turn.turnId)}
+                            >
+                              {turn.sources.some((source) => source.readStatus === 'read')
+                                ? `${turn.sources.filter((source) => source.readStatus === 'read').length} sources`
+                                : 'Sources'}
+                            </button>
+                          )}
+                          {canCopy && (
+                            <button
+                              type="button"
+                              className="turn-action-btn"
+                              data-copied={isCopied || undefined}
+                              aria-label={isCopied ? labels.copied : labels.copy}
+                              onClick={() => handleCopyAnswer(turn.turnId, answerText)}
+                            >
+                              {isCopied ? (
+                                <Check size={13} aria-hidden="true" />
+                              ) : (
+                                <Copy size={13} aria-hidden="true" />
+                              )}
+                              <span>{isCopied ? labels.copied : labels.copy}</span>
+                            </button>
+                          )}
+                          {canRetry && onRetry && (
+                            <button
+                              type="button"
+                              className="turn-action-btn"
+                              disabled={retryDisabled}
+                              aria-label={labels.retry}
+                              onClick={() => onRetry(turn.userMessage.text)}
+                            >
+                              <RotateCcw size={13} aria-hidden="true" />
+                              <span>{labels.retry}</span>
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
                   </motion.article>
@@ -213,7 +323,7 @@ export function ConversationLayout({
               refreshScroll();
             }}>
               <ArrowDown aria-hidden="true" size={14} />
-              {jumpLabel}
+              {labels.jump}
             </button>
           )}
           {children}
@@ -231,7 +341,7 @@ export function SubmissionResult({
   active: boolean;
 }) {
   const text = submission.resultText;
-  const { state, label } = statusFor(submission);
+  const { state, label } = statusFor(submission, askLocale());
   const delivery =
     submission.delivery === 'written'
       ? submission.route === 'edit'
@@ -274,7 +384,8 @@ export function Sources({
   show: (turnId: string) => void;
   close: () => void;
 }) {
-  const searched = turns.filter((turn) => turn.searchStatus !== 'idle');
+  const locale = askLocale();
+  const searched = turns.filter(hasSourcesOrSearch);
   const open = searched.find((turn) => turn.turnId === openedTurnId);
   const turn = open ?? searched[searched.length - 1];
   const [failure, setFailure] = useState<{ turnId: string; message: unknown }>();
@@ -297,7 +408,7 @@ export function Sources({
       </button>
       {open && (
         <section id="ask-sources" aria-label="Web search sources" className="source-panel">
-          <p role="status">{SEARCH_LABEL[open.searchStatus]}</p>
+          <p role="status">{searchStatusLabel(open.searchStatus, locale)}</p>
           <AskNotice
             severity="warning"
             operation="ask-source"
@@ -326,7 +437,7 @@ export function Sources({
                   </strong>
                   <small>{source.url}</small>
                   {source.snippet && <span>{source.snippet}</span>}
-                  <small>{SOURCE_READ_LABEL[source.readStatus]}</small>
+                  <small>{sourceReadLabel(source.readStatus, locale)}</small>
                 </button>
               </li>
             ))}

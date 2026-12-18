@@ -228,13 +228,42 @@ async fn forward_legacy_event(
             if selection_voice_blocks_dictation_capsule(app) {
                 return;
             }
+            if snapshot.session_id.is_some_and(|id| {
+                let id_str = id.to_string();
+                app.try_state::<Arc<crate::ask_window::Desktop>>()
+                    .is_some_and(|ask| {
+                        ask.capsule_is_suppressed(&id_str)
+                            || (ask.recognizes_capsule(&id_str)
+                                && matches!(
+                                    snapshot.phase,
+                                    DictationPhase::Transcribing
+                                        | DictationPhase::Polishing
+                                        | DictationPhase::Inserting
+                                        | DictationPhase::Completed
+                                        | DictationPhase::Failed
+                                        | DictationPhase::Cancelled
+                                ))
+                    })
+            }) {
+                return;
+            }
             emit_dictation_state(app, backend, snapshot)
         }
         BackendEventKind::DictationJobsChanged(jobs) => {
             let _ = app.emit("dictation:jobs", &jobs);
             let current = backend.snapshot();
             if current.dictation.session_id.is_none() {
-                if let Some(job) = jobs.first() {
+                let ask = app.try_state::<Arc<crate::ask_window::Desktop>>();
+                let next_job = jobs.iter().find(|job| {
+                    let Some(id) = job.session_id else {
+                        return true;
+                    };
+                    let id_str = id.to_string();
+                    !ask.as_ref().is_some_and(|ask| {
+                        ask.capsule_is_suppressed(&id_str) || ask.recognizes_capsule(&id_str)
+                    })
+                });
+                if let Some(job) = next_job {
                     emit_dictation_state(app, backend, job.clone());
                 }
             }
@@ -248,6 +277,13 @@ async fn forward_legacy_event(
         BackendEventKind::TranscriptDelta(_) => {}
         BackendEventKind::DictationCompleted(result) => {
             if selection_voice_blocks_dictation_capsule(app) {
+                return;
+            }
+            let id_str = result.session_id.to_string();
+            if app
+                .try_state::<Arc<crate::ask_window::Desktop>>()
+                .is_some_and(|ask| ask.capsule_is_suppressed(&id_str) || ask.recognizes_capsule(&id_str))
+            {
                 return;
             }
             let Some(payload) = crate::capsule_feedback::dictation_completion_payload(

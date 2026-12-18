@@ -499,3 +499,383 @@ fn provider_completion_checks_never_show_native_thought_text() {
         }
     }
 }
+
+#[tokio::test]
+async fn independent_deepseek_suite_fallback_works_without_changing_pipeline_or_asr() {
+    use crate::credentials::{ChannelKind, ChannelMutation, CredentialKey, CredentialNamespace};
+    use crate::shared_types::{PipelineMode, UserPreferences};
+    use crate::{InMemoryCredentialStore, PlatformProfile, PreferencesStore, SecretValue};
+
+    let dir = std::env::temp_dir().join(format!("openless-ask-ds-fallback-{}", Uuid::new_v4()));
+    crate::fs_ops::create_dir_all(&dir).unwrap();
+    let prefs_path = dir.join("preferences.json");
+    let preferences = Arc::new(
+        PreferencesStore::open(&prefs_path, &PlatformProfile::portable()).unwrap(),
+    );
+
+    // Traditional pipeline with Volcengine ASR and no LLM channel configured
+    preferences
+        .set(UserPreferences {
+            pipeline_mode: PipelineMode::Traditional,
+            multimodal_pipeline_enabled: false,
+            active_asr_provider: "volcengine".into(),
+            active_llm_provider: String::new(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let credentials = Arc::new(InMemoryCredentialStore::default());
+    let factory = ConfiguredAskModels::new(credentials.clone(), preferences.clone());
+
+    // Without DeepSeek suite configured, fails cleanly with askModelNotConfigured
+    let missing_err = factory.prepare(false).await.err().unwrap();
+    assert_eq!(missing_err.code, BackendErrorCode::Provider);
+    assert_eq!(missing_err.message, "askModelNotConfigured");
+
+    // Configure DeepSeek suite credentials ONLY (do not change pipeline_mode or ASR)
+    credentials
+        .write(
+            CredentialKey::new(
+                CredentialNamespace::Application,
+                None,
+                crate::deepseek_suite::CONFIG_ACCOUNT,
+            )
+            .unwrap(),
+            SecretValue::new(r#"{"apiKey":"sk-deepseek-suite-fixture","voice":"stella"}"#),
+        )
+        .await
+        .unwrap();
+
+    // 1. No LLM channel -> falls back to DeepSeek Suite
+    let model = factory.prepare(false).await.unwrap();
+    assert_eq!(model.label().service, "deepseek");
+    assert_eq!(model.label().channel, crate::deepseek_suite::CHANNEL_ID);
+    assert_eq!(model.label().model, crate::deepseek_suite::MODEL);
+    assert!(model.capabilities().deep_thinking);
+    assert!(model.capabilities().image_input);
+    assert_eq!(preferences.get().pipeline_mode, PipelineMode::Traditional);
+    assert_eq!(preferences.get().active_asr_provider, "volcengine");
+
+    // 2. Unsupported active LLM providers (codex-oauth and siwc) -> fall back to DeepSeek Suite
+    for unsupported in [
+        crate::polish::CODEX_OAUTH_PROVIDER_ID,
+        crate::siwc::PROVIDER_ID,
+    ] {
+        let mut prefs = preferences.get();
+        prefs.active_llm_provider = unsupported.into();
+        preferences.set(prefs).unwrap();
+        let fallback = factory.prepare(false).await.unwrap();
+        assert_eq!(fallback.label().service, "deepseek");
+        assert_eq!(fallback.label().channel, crate::deepseek_suite::CHANNEL_ID);
+        assert_eq!(fallback.label().model, crate::deepseek_suite::MODEL);
+    }
+
+    // 3. When a supported LLM channel IS configured, primary LLM wins over DeepSeek fallback
+    credentials
+        .mutate_channel(ChannelMutation::Create {
+            kind: ChannelKind::Llm,
+            provider_type: "openai-compatible".into(),
+            name: "Primary LLM".into(),
+        })
+        .await
+        .unwrap();
+    let channel_id = credentials
+        .list_channels(ChannelKind::Llm)
+        .await
+        .unwrap()[0]
+        .id
+        .clone();
+    for (account, value) in [
+        ("ark.endpoint", "https://api.openai.com/v1"),
+        ("ark.api_key", "sk-primary-openai-fixture"),
+        ("ark.model_id", "gpt-4o-mini"),
+    ] {
+        credentials
+            .write(
+                CredentialKey::new(CredentialNamespace::Llm, Some(channel_id.clone()), account)
+                    .unwrap(),
+                SecretValue::new(value),
+            )
+            .await
+            .unwrap();
+    }
+    let primary = factory.prepare(false).await.unwrap();
+    assert_eq!(primary.label().channel, channel_id);
+    assert_eq!(primary.label().model, "gpt-4o-mini");
+
+    let _ = crate::fs_ops::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn dedicated_ask_model_override_routes_independently_of_dictation_polish_llm() {
+    use crate::credentials::{ChannelKind, ChannelMutation, CredentialKey, CredentialNamespace};
+    use crate::shared_types::{PipelineMode, UserPreferences};
+    use crate::{InMemoryCredentialStore, PlatformProfile, PreferencesStore, SecretValue};
+
+    let dir = std::env::temp_dir().join(format!("openless-ask-model-override-{}", Uuid::new_v4()));
+    crate::fs_ops::create_dir_all(&dir).unwrap();
+    let prefs_path = dir.join("preferences.json");
+    let preferences = Arc::new(
+        PreferencesStore::open(&prefs_path, &PlatformProfile::portable()).unwrap(),
+    );
+    preferences
+        .set(UserPreferences {
+            pipeline_mode: PipelineMode::Traditional,
+            multimodal_pipeline_enabled: false,
+            active_asr_provider: "volcengine".into(),
+            active_llm_provider: String::new(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let credentials = Arc::new(InMemoryCredentialStore::default());
+    // Create Channel 1 (fast polish LLM) and Channel 2 (dedicated Ask LLM, even disabled for polish)
+    credentials
+        .mutate_channel(ChannelMutation::Create {
+            kind: ChannelKind::Llm,
+            provider_type: "openai-compatible".into(),
+            name: "Fast Polish".into(),
+        })
+        .await
+        .unwrap();
+    credentials
+        .mutate_channel(ChannelMutation::Create {
+            kind: ChannelKind::Llm,
+            provider_type: "openai-compatible".into(),
+            name: "Smart Q&A".into(),
+        })
+        .await
+        .unwrap();
+    let channels = credentials.list_channels(ChannelKind::Llm).await.unwrap();
+    let polish_id = channels[0].id.clone();
+    let ask_id = channels[1].id.clone();
+
+    credentials
+        .mutate_channel(ChannelMutation::SetEnabled {
+            kind: ChannelKind::Llm,
+            id: ask_id.clone(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+
+    for (channel_id, model_id, api_key) in [
+        (&polish_id, "gpt-4o-mini", "sk-polish-fixture"),
+        (&ask_id, "gpt-4.1", "sk-ask-fixture"),
+    ] {
+        for (account, value) in [
+            ("ark.endpoint", "https://api.openai.com/v1"),
+            ("ark.api_key", api_key),
+            ("ark.model_id", model_id),
+        ] {
+            credentials
+                .write(
+                    CredentialKey::new(CredentialNamespace::Llm, Some(channel_id.clone()), account)
+                        .unwrap(),
+                    SecretValue::new(value),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    credentials
+        .write(
+            CredentialKey::new(
+                CredentialNamespace::Application,
+                None,
+                crate::deepseek_suite::CONFIG_ACCOUNT,
+            )
+            .unwrap(),
+            SecretValue::new(r#"{"apiKey":"sk-deepseek-suite-fixture","voice":"stella"}"#),
+        )
+        .await
+        .unwrap();
+
+    let factory = ConfiguredAskModels::new(credentials.clone(), preferences.clone());
+
+    // Default (no override): follows active polish channel
+    let default_model = factory.prepare(false).await.unwrap();
+    assert_eq!(default_model.label().channel, polish_id);
+    assert_eq!(default_model.label().model, "gpt-4o-mini");
+
+    // Override to dedicated LLM channel (even while disabled for dictation polish!)
+    let ask_config_key = CredentialKey::new(
+        CredentialNamespace::Application,
+        None,
+        ASK_MODEL_CONFIG_ACCOUNT,
+    )
+    .unwrap();
+    credentials
+        .write(
+            ask_config_key.clone(),
+            SecretValue::new(format!(r#"{{"providerId":"{ask_id}"}}"#)),
+        )
+        .await
+        .unwrap();
+
+    let dedicated_model = factory.prepare(false).await.unwrap();
+    assert_eq!(dedicated_model.label().channel, ask_id);
+    assert_eq!(dedicated_model.label().model, "gpt-4.1");
+
+    // Even when pipeline_mode switches to Deepseek Suite, explicit Ask channel override still wins
+    let mut prefs = preferences.get();
+    prefs.pipeline_mode = PipelineMode::Deepseek;
+    preferences.set(prefs).unwrap();
+    let dedicated_in_suite = factory.prepare(false).await.unwrap();
+    assert_eq!(dedicated_in_suite.label().channel, ask_id);
+    assert_eq!(dedicated_in_suite.label().model, "gpt-4.1");
+
+    // Override to DeepSeek Suite works even in Traditional mode
+    let mut prefs = preferences.get();
+    prefs.pipeline_mode = PipelineMode::Traditional;
+    preferences.set(prefs).unwrap();
+    credentials
+        .write(
+            ask_config_key.clone(),
+            SecretValue::new(format!(
+                r#"{{"providerId":"{}"}}"#,
+                crate::deepseek_suite::CHANNEL_ID
+            )),
+        )
+        .await
+        .unwrap();
+    let suite_override = factory.prepare(false).await.unwrap();
+    assert_eq!(suite_override.label().channel, crate::deepseek_suite::CHANNEL_ID);
+    assert_eq!(suite_override.label().model, crate::deepseek_suite::MODEL);
+
+    // Clearing providerId returns to following dictation polish LLM
+    credentials
+        .write(ask_config_key.clone(), SecretValue::new(r#"{"providerId":""}"#))
+        .await
+        .unwrap();
+    let back_to_default = factory.prepare(false).await.unwrap();
+    assert_eq!(back_to_default.label().channel, polish_id);
+    assert_eq!(back_to_default.label().model, "gpt-4o-mini");
+
+    // Deleted / nonexistent dedicated channel returns askModelNotConfigured cleanly
+    credentials
+        .write(
+            ask_config_key,
+            SecretValue::new(r#"{"providerId":"deleted-channel-id"}"#),
+        )
+        .await
+        .unwrap();
+    let missing_err = factory.prepare(false).await.err().unwrap();
+    assert_eq!(missing_err.code, BackendErrorCode::Provider);
+    assert_eq!(missing_err.message, "askModelNotConfigured");
+
+    let _ = crate::fs_ops::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn model_http_errors_are_categorized_and_never_leak_api_key() {
+    let secret_key = "sk-canary-never-leak-987654321";
+
+    // 1. HTTP 401 Unauthorized (non-retryable) & 429 Too Many Requests (retryable)
+    for (status_line, expect_retryable) in [
+        ("401 Unauthorized", false),
+        ("429 Too Many Requests", true),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let body = format!(r#"{{"error":"rejected key {secret_key}"}}"#);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let req = crate::net::credential_http_for_url(&url)
+            .post(&url)
+            .bearer_auth(secret_key)
+            .json(&json!({"model": "fixture", "messages": []}));
+        let err = stream(req, LlmRequestFormat::ChatCompletions, false, Arc::new(|_| {}))
+            .await
+            .err()
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(err.code, BackendErrorCode::Provider);
+        assert_eq!(err.message, "askModelRequestFailed");
+        assert_eq!(err.retryable, expect_retryable);
+        assert!(!err.message.contains(secret_key));
+        assert!(!format!("{err:?}").contains(secret_key));
+    }
+
+    // 2. Timeout -> askModelTimeout (retryable, no key leak)
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            let _ = done_rx.await;
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(80))
+            .build()
+            .unwrap();
+        let req = client
+            .post(&url)
+            .bearer_auth(secret_key)
+            .json(&json!({"model": "fixture", "messages": []}));
+        let err = stream(req, LlmRequestFormat::ChatCompletions, false, Arc::new(|_| {}))
+            .await
+            .err()
+            .unwrap();
+        let _ = done_tx.send(());
+        server.await.unwrap();
+        assert_eq!(err.code, BackendErrorCode::Provider);
+        assert_eq!(err.message, "askModelTimeout");
+        assert!(err.retryable);
+        assert!(!err.message.contains(secret_key));
+        assert!(!format!("{err:?}").contains(secret_key));
+    }
+
+    // 3. Abrupt disconnect -> askModelNetworkError (retryable, no key leak)
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(socket);
+        });
+        let req = crate::net::credential_http_for_url(&url)
+            .post(&url)
+            .bearer_auth(secret_key)
+            .json(&json!({"model": "fixture", "messages": []}));
+        let err = stream(req, LlmRequestFormat::ChatCompletions, false, Arc::new(|_| {}))
+            .await
+            .err()
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(err.code, BackendErrorCode::Provider);
+        assert_eq!(err.message, "askModelNetworkError");
+        assert!(err.retryable);
+        assert!(!err.message.contains(secret_key));
+        assert!(!format!("{err:?}").contains(secret_key));
+    }
+
+    // 4. Missing credentials -> askModelNotConfigured (non-retryable)
+    {
+        let dir = std::env::temp_dir().join(format!("openless-ask-missing-key-{}", Uuid::new_v4()));
+        crate::fs_ops::create_dir_all(&dir).unwrap();
+        let prefs = Arc::new(
+            PreferencesStore::open(&dir.join("preferences.json"), &crate::PlatformProfile::portable())
+                .unwrap(),
+        );
+        let factory = ConfiguredAskModels::new(
+            Arc::new(crate::InMemoryCredentialStore::default()),
+            prefs,
+        );
+        let err = factory.prepare(false).await.err().unwrap();
+        assert_eq!(err.code, BackendErrorCode::Provider);
+        assert_eq!(err.message, "askModelNotConfigured");
+        assert!(!err.retryable);
+        assert!(!format!("{err:?}").contains(secret_key));
+        let _ = crate::fs_ops::remove_dir_all(dir);
+    }
+}
